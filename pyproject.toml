@@ -1,0 +1,20 @@
+[project]
+name = "qwen-worker-mcp"
+version = "0.1.0"
+description = "MCP server turning a local/remote llama.cpp model into a bounded coding worker agent for Antigravity and Codex"
+readme = "README.md"
+authors = [
+    { name = "HX-Huax", email = "yuerulin45@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=2.3.0",
+    "openai>=3.65.0",
+]
+
+[project.scripts]
+qwen-worker-mcp = "qwen_worker_mcp:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
