@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import ToolAnnotations
 
 from .agent import run_coding_agent
@@ -22,10 +22,15 @@ ReasoningEffort = Literal["off", "low", "high", "xhigh"]
 
 SERVER_INSTRUCTIONS = (
     "Delegate bounded coding, drafting, analysis, and multi-task batch work to a local/remote "
-    "llama.cpp Qwen worker model. Use `qwen_status` to check endpoint health and slot capacity. "
-    "Use `ask_qwen` or `batch_ask_qwen` for read-only analysis, review, or code generation. "
-    "Use `delegate_code` to have Qwen inspect files and edit ONLY explicitly listed files inside "
-    "`project_dir` (prefer running in a dedicated Git worktree or passing `dry_run=True` first). "
+    "llama.cpp Qwen worker model. Use `qwen_status` to check endpoint health, active model, and "
+    "runtime tuning defaults. Use single-turn `ask_qwen` or `batch_ask_qwen` (fastest, highest "
+    "success rate) for drafting large new files (>250 lines), code analysis, reviews, or parallel "
+    "tasks; let the host write large drafted files directly. Use `delegate_code` for focused edits "
+    "to 1-2 files (<~200 lines changed), attaching minimal `context_files` (avoid multi-thousand-line "
+    "files unless truly needed) and supplying `verify_command`. By default, `ask_qwen` uses "
+    "QWEN_REASONING_EFFORT (default `xhigh`) while multi-turn `delegate_code` uses "
+    "QWEN_DELEGATE_REASONING_EFFORT (default `low`) to stay fast and avoid client timeouts; "
+    "override per call via `reasoning_effort` (`high` for tricky algorithms, `off` for boilerplate). "
     "Always inspect the returned diff and verify test results before accepting changes."
 )
 
@@ -100,10 +105,16 @@ def create_server(
         )
     )
     async def qwen_status() -> str:
-        """Check connectivity, active model, context window, and slot capacity of llama.cpp."""
+        """Check connectivity, active model, context window, slot capacity, and active config."""
         status = await llm.get_status()
         status["max_concurrency"] = cfg.max_concurrency
         status["in_flight_tasks"] = gate.in_flight
+        status["default_max_tokens"] = cfg.default_max_tokens
+        status["task_timeout"] = cfg.task_timeout
+        status["reasoning_effort"] = cfg.reasoning_effort
+        status["delegate_reasoning_effort"] = cfg.delegate_reasoning_effort
+        status["default_max_turns"] = cfg.default_max_turns
+        status["preserve_reasoning"] = cfg.preserve_reasoning
         return json.dumps(status, ensure_ascii=False, indent=2)
 
     @mcp.tool(
@@ -285,17 +296,20 @@ def create_server(
         files: list[str],
         context_files: list[str] | None = None,
         verify_command: str | None = None,
-        max_turns: int = 12,
+        max_turns: int | None = None,
         dry_run: bool = False,
         temperature: float | None = None,
+        max_tokens: int | None = None,
         reasoning_effort: ReasoningEffort | None = None,
+        ctx: Context | None = None,
     ) -> str:
         """
         Delegate a bounded coding task to Qwen inside `project_dir`.
 
-        The worker can read/search files in `project_dir`, edit ONLY the explicit relative paths in
-        `files`, and optionally run `verify_command` (unless `dry_run=True`). Returns a unified
-        diff and verification summary. Prefer running in a dedicated Git worktree.
+        Best for focused edits to 1-2 files (<~200 lines changed). For large new files (>250 lines),
+        prefer `ask_qwen` and write the result on the host. The worker can read/search files in
+        `project_dir`, edit ONLY the explicit relative paths in `files`, and optionally run
+        `verify_command` (unless `dry_run=True`).
         """
         if not task.strip():
             return "Error: task must be non-empty"
@@ -312,6 +326,17 @@ def create_server(
         except Exception as exc:
             return f"Error initializing workspace sandbox: {exc}"
 
+        effective_turns = cfg.default_max_turns if max_turns is None else max_turns
+        effective_effort = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else cfg.delegate_reasoning_effort
+        )
+
+        async def _report_progress(turn: int, total: int, message: str) -> None:
+            if ctx is not None:
+                await ctx.report_progress(float(turn), float(total), message)
+
         try:
             async with gate.acquire():
                 outcome = await asyncio.wait_for(
@@ -321,13 +346,17 @@ def create_server(
                         task=task,
                         context_files=context_files or (),
                         verify_command=verify_command,
-                        max_turns=max_turns,
+                        max_turns=effective_turns,
                         temperature=temperature,
-                        reasoning_effort=reasoning_effort,
+                        max_tokens=max_tokens,
+                        reasoning_effort=effective_effort,
+                        preserve_reasoning=cfg.preserve_reasoning,
+                        deadline_s=cfg.task_timeout,
+                        on_progress=_report_progress if ctx is not None else None,
                         verify_timeout=cfg.verify_timeout,
                         max_tool_output_chars=cfg.max_tool_output_chars,
                     ),
-                    timeout=cfg.task_timeout,
+                    timeout=cfg.task_timeout + 5.0,
                 )
         except asyncio.TimeoutError:
             partial_diff = sandbox.build_unified_diff()

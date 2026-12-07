@@ -113,6 +113,33 @@ class WorkspaceSandboxTests(unittest.TestCase):
         self.assertIn("def add", ctx)
         self.assertIn("(not found", ctx)
 
+    def test_read_file_default_window_and_span_cap(self) -> None:
+        big_lines = "\n".join(f"line_{i}" for i in range(1, 321))
+        (self.root / "src" / "big.txt").write_text(big_lines + "\n", encoding="utf-8")
+        sb = WorkspaceSandbox(self.root, ["src/app.py"])
+
+        default_read, _, s1, e1, total = sb.read_file_with_bounds("src/big.txt")
+        self.assertEqual((s1, e1, total), (1, 150, 320))
+        self.assertIn("[lines 1-150 of 320]", default_read)
+
+        capped_read, _, s2, e2, _ = sb.read_file_with_bounds(
+            "src/big.txt", start_line=1, end_line=320
+        )
+        self.assertEqual((s2, e2), (1, 250))
+        self.assertIn("capped at 250 lines per call", capped_read)
+
+    def test_preload_for_agent_marks_complete_and_truncates_large_context(self) -> None:
+        big_ctx = "\n".join(f"ctx_{i}" for i in range(1, 261))
+        (self.root / "src" / "huge_ref.h").write_text(big_ctx + "\n", encoding="utf-8")
+        sb = WorkspaceSandbox(self.root, ["src/app.py"])
+
+        preloaded, complete = sb.preload_for_agent(["src/huge_ref.h"])
+        self.assertIn("src/app.py", complete)
+        self.assertNotIn("src/huge_ref.h", complete)
+        self.assertIn("### src/app.py [WRITABLE, COMPLETE - do not re-read]", preloaded)
+        self.assertIn("### src/huge_ref.h [READ-ONLY, TRUNCATED at line 200 of 260]", preloaded)
+        self.assertIn("use search_text to locate symbols", preloaded)
+
 
 if __name__ == "__main__":
     unittest.main()

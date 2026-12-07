@@ -61,17 +61,47 @@ def _check_contained(root: Path, candidate_abs: Path, orig_label: str) -> Path:
     return resolved_parent / candidate_abs.name
 
 
-def _format_numbered_lines(text: str, start_line: int, end_line: int) -> str:
+def _format_numbered_lines_bounded(
+    text: str,
+    start_line: int,
+    end_line: int | None,
+    *,
+    default_window: int = 150,
+    max_span: int = 250,
+) -> tuple[str, int, int, int]:
     lines = text.splitlines()
     total = len(lines)
     if total == 0:
-        return "(empty file, 0 lines)"
+        return "(empty file, 0 lines)", 1, 0, 0
     start = max(1, start_line)
-    end = min(total, max(start, end_line))
     if start > total:
-        return f"(start_line {start} exceeds total lines {total})"
-    body = "\n".join(f"L{idx:04d}: {lines[idx - 1]}" for idx in range(start, end + 1))
-    return f"[lines {start}-{end} of {total}]\n{body}"
+        return f"(start_line {start} exceeds total lines {total})", start, total, total
+
+    requested_end = (
+        start + default_window - 1 if end_line is None else max(start, end_line)
+    )
+    capped_by_span = (requested_end - start + 1) > max_span
+    effective_end = min(
+        total, start + max_span - 1 if capped_by_span else requested_end
+    )
+    body = "\n".join(
+        f"L{idx:04d}: {lines[idx - 1]}" for idx in range(start, effective_end + 1)
+    )
+    formatted = f"[lines {start}-{effective_end} of {total}]\n{body}"
+    if capped_by_span and effective_end < total:
+        formatted += (
+            f"\n... [capped at {max_span} lines per call; "
+            "use search_text or another read_file range if needed]"
+        )
+    return formatted, start, effective_end, total
+
+
+def _format_numbered_lines(
+    text: str,
+    start_line: int,
+    end_line: int | None = None,
+) -> str:
+    return _format_numbered_lines_bounded(text, start_line, end_line)[0]
 
 
 def read_context_files(
@@ -198,11 +228,41 @@ class WorkspaceSandbox:
             raise ValueError(f"Cannot read binary file: {rel_posix}")
         return raw_bytes.decode("utf-8", errors="replace")
 
-    def read_file(self, path: str, start_line: int = 1, end_line: int = 300) -> str:
-        """Read a line range from a file inside the project directory."""
+    def resolve_rel_path(self, rel_path: str) -> str:
+        """Validate and canonicalize a relative path inside the project root."""
+        rel_posix, _ = self._resolve_safe(rel_path, for_write=False)
+        return rel_posix
+
+    def read_file_with_bounds(
+        self,
+        path: str,
+        start_line: int = 1,
+        end_line: int | None = None,
+    ) -> tuple[str, str, int, int, int]:
+        """Read a bounded line range and return (output, rel_posix, start, end, total_lines)."""
         rel_posix, resolved = self._resolve_safe(path, for_write=False)
         text = self._read_text_internal(rel_posix, resolved)
-        return f"File: {rel_posix}\n{_format_numbered_lines(text, start_line, end_line)}"
+        formatted, actual_start, actual_end, total = _format_numbered_lines_bounded(
+            text, start_line, end_line
+        )
+        return (
+            f"File: {rel_posix}\n{formatted}",
+            rel_posix,
+            actual_start,
+            actual_end,
+            total,
+        )
+
+    def read_file(
+        self,
+        path: str,
+        start_line: int = 1,
+        end_line: int | None = None,
+    ) -> str:
+        """Read a bounded line range from a file inside the project directory."""
+        return self.read_file_with_bounds(
+            path, start_line=start_line, end_line=end_line
+        )[0]
 
     def list_files(
         self,
@@ -406,6 +466,118 @@ class WorkspaceSandbox:
         mode_note = " (dry-run)" if self.dry_run else ""
         return f"Wrote {rel_posix}{mode_note} ({lines} lines, {len(content.encode('utf-8'))} bytes)."
 
+    def preload_for_agent(
+        self,
+        context_files: Sequence[str] = (),
+        *,
+        target_char_budget: int = 16_000,
+        context_char_budget: int = 12_000,
+        max_context_lines: int = 200,
+    ) -> tuple[str, set[str]]:
+        """Preload writable and read-only files separately and return complete file set."""
+        blocks: list[str] = []
+        complete_files: set[str] = set()
+        seen: set[str] = set()
+
+        def _preload_group(
+            paths: Sequence[str],
+            *,
+            char_budget: int,
+            max_lines: int,
+            role_label: str,
+        ) -> None:
+            remaining = char_budget
+            for raw_path in paths:
+                try:
+                    rel_posix, resolved = self._resolve_safe(raw_path, for_write=False)
+                except ValueError as exc:
+                    blocks.append(f"### {raw_path}\n(invalid path: {exc})\n")
+                    continue
+
+                if rel_posix in seen:
+                    continue
+                seen.add(rel_posix)
+
+                try:
+                    text = self._read_text_internal(rel_posix, resolved)
+                except FileNotFoundError:
+                    blocks.append(
+                        f"### {rel_posix} [{role_label}, NEW FILE]\n"
+                        "[does not exist yet; create with write_file]\n"
+                    )
+                    continue
+                except ValueError as exc:
+                    blocks.append(f"### {rel_posix} [{role_label}]\n({exc})\n")
+                    continue
+
+                lines = text.splitlines()
+                total_lines = len(lines)
+                if total_lines == 0:
+                    blocks.append(
+                        f"### {rel_posix} [{role_label}, COMPLETE - do not re-read]\n"
+                        "(empty file, 0 lines)\n"
+                    )
+                    complete_files.add(rel_posix)
+                    continue
+
+                shown_end = min(total_lines, max_lines)
+                numbered, _, _, _ = _format_numbered_lines_bounded(
+                    text,
+                    1,
+                    shown_end,
+                    default_window=max_lines,
+                    max_span=max_lines,
+                )
+                truncated_by_lines = shown_end < total_lines
+
+                if truncated_by_lines:
+                    header = (
+                        f"### {rel_posix} [{role_label}, TRUNCATED at line {shown_end} of {total_lines}]"
+                    )
+                    tail_note = (
+                        f"\n[truncated at line {shown_end} of {total_lines}; "
+                        "use search_text to locate symbols instead of paging sequentially]"
+                    )
+                else:
+                    header = (
+                        f"### {rel_posix} [{role_label}, COMPLETE - do not re-read]"
+                    )
+                    tail_note = ""
+
+                block = f"{header}\n```\n{numbered}\n```{tail_note}\n"
+                if len(block) > remaining:
+                    if remaining > 300:
+                        blocks.append(
+                            f"### {rel_posix} [{role_label}, TRUNCATED - {total_lines} lines total]\n"
+                            + block[len(header) + 1 : remaining]
+                            + "\n... [truncated due to budget; use search_text to locate symbols]\n"
+                        )
+                    else:
+                        blocks.append(
+                            f"### {rel_posix} [{role_label}, OMITTED - {total_lines} lines total]\n"
+                            "(omitted from initial prompt due to budget; use search_text or targeted read_file)\n"
+                        )
+                    remaining = 0
+                else:
+                    blocks.append(block)
+                    remaining -= len(block)
+                    if not truncated_by_lines:
+                        complete_files.add(rel_posix)
+
+        _preload_group(
+            self.allowed_write_paths,
+            char_budget=target_char_budget,
+            max_lines=400,
+            role_label="WRITABLE",
+        )
+        _preload_group(
+            context_files,
+            char_budget=context_char_budget,
+            max_lines=max_context_lines,
+            role_label="READ-ONLY",
+        )
+        return "\n".join(blocks), complete_files
+
     def preload_context(
         self,
         paths: Sequence[str],
@@ -436,7 +608,7 @@ class WorkspaceSandbox:
                 blocks.append(f"### {rel_posix}\n({exc})\n")
                 continue
 
-            numbered = _format_numbered_lines(text, 1, 400)
+            numbered = _format_numbered_lines(text, 1, 250)
             block = f"### {rel_posix}\n```\n{numbered}\n```\n"
             if len(block) > remaining:
                 if remaining > 250:

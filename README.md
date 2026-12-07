@@ -70,7 +70,11 @@ Antigravity 全局 MCP 配置文件位于 `~/.gemini/config/mcp_config.json`，�
         "QWEN_BASE_URL": "http://127.0.0.1:18080/v1",
         "QWEN_MODEL": "auto",
         "QWEN_MAX_CONCURRENCY": "4",
-        "QWEN_REASONING_EFFORT": "xhigh"
+        "QWEN_DEFAULT_MAX_TOKENS": "16384",
+        "QWEN_TASK_TIMEOUT": "150",
+        "QWEN_DEFAULT_MAX_TURNS": "6",
+        "QWEN_REASONING_EFFORT": "xhigh",
+        "QWEN_DELEGATE_REASONING_EFFORT": "low"
       }
     }
   }
@@ -96,7 +100,11 @@ tool_timeout_sec = 600
 QWEN_BASE_URL = "http://127.0.0.1:18080/v1"
 QWEN_MODEL = "auto"
 QWEN_MAX_CONCURRENCY = "4"
+QWEN_DEFAULT_MAX_TOKENS = "16384"
+QWEN_TASK_TIMEOUT = "360"
+QWEN_DEFAULT_MAX_TURNS = "6"
 QWEN_REASONING_EFFORT = "xhigh"
+QWEN_DELEGATE_REASONING_EFFORT = "low"
 ```
 
 或使用 `codex mcp add` 命令行注册：
@@ -106,7 +114,11 @@ codex mcp add qwen-worker \
   --env QWEN_BASE_URL=http://127.0.0.1:18080/v1 \
   --env QWEN_MODEL=auto \
   --env QWEN_MAX_CONCURRENCY=4 \
+  --env QWEN_DEFAULT_MAX_TOKENS=16384 \
+  --env QWEN_TASK_TIMEOUT=360 \
+  --env QWEN_DEFAULT_MAX_TURNS=6 \
   --env QWEN_REASONING_EFFORT=xhigh \
+  --env QWEN_DELEGATE_REASONING_EFFORT=low \
   -- /home/hx/Dev/Qwen4Warper/qwen-worker-mcp/.venv/bin/qwen-worker-mcp
 ```
 
@@ -134,15 +146,14 @@ codex mcp add qwen-worker \
 | `batch_ask_qwen` | 只读 | 一次并发执行最多 16 个独立只读子任务（受 `QWEN_MAX_CONCURRENCY` 限制），适合批量写测试或批量 review |
 | `delegate_code` | 受控写入 | 让 Qwen 在 `project_dir` 内读取/搜索代码，**仅修改显式指定的 `files`**，并可选执行 `verify_command` 验证 |
 
-### 推荐委派流程
+### 推荐委派流程与性能调优说明
 
-1. 先用 `qwen_status` 确认远端 4090 节点模型已就绪。
-2. 复杂分析或独立代码草稿用 `ask_qwen` / `batch_ask_qwen`（零写入风险）。
-3. 实际改代码用 `delegate_code`：
-   - 尽量在独立 Git worktree 中运行；或先设置 `dry_run=true` 预览 Unified Diff。
-   - 精确列出允许改动的 `files`，把只读参考文件放到 `context_files`。
-   - 传入 `verify_command`（如 `pytest -q`、`python -m unittest`），让 Worker 改完自测并按报错自行修复。
-   - 主 Agent（Agy / Codex）最后复核返回的 Diff 与验证结果。
+1. 先用 `qwen_status` 确认远端 4090 节点模型、并发与当前超时/推理档位配置。
+2. **大图起草 / 大文件新建（>250 行）优先用 `ask_qwen` / `batch_ask_qwen`**：无多轮工具调用开销，默认使用 `xhigh` 推理且单轮输出上限提高至 `16384`，由主 Agent（Agy / Codex）直接将生成代码落盘。
+3. **局部修改与自测用 `delegate_code`**：
+   - 最适合 1~2 个小文件、改动 `<200` 行的精准补丁；尽量少挂大尺寸 `context_files`（超出 200 行的只读文件会自动截断并引导使用 `search_text`）。
+   - 多轮 `delegate_code` 默认采用 `QWEN_DELEGATE_REASONING_EFFORT=low`、不回传历史 `reasoning_content`、禁止重复读取已完整注入的文件，并由 `QWEN_TASK_TIMEOUT=150`（Agy）在客户端 ~180s 硬超时之前优雅收尾并保留已改 Diff。
+   - 复杂算法修改可在单次调用里显式传 `reasoning_effort="high"`；Codex 因 `tool_timeout_sec=600`，配置模板中默认放宽到 `QWEN_TASK_TIMEOUT=360`。
 
 ---
 
@@ -154,12 +165,15 @@ codex mcp add qwen-worker \
 | `QWEN_API_KEY` | `local` | API Key |
 | `QWEN_MODEL` | `auto` | 模型名；`auto` 时自动读取 `/v1/models` 第一个模型 |
 | `QWEN_MAX_CONCURRENCY` | `4` | 单 MCP 进程最大并发请求/任务数 |
-| `QWEN_TIMEOUT` | `300.0` | 单次 LLM HTTP 请求超时（秒） |
-| `QWEN_TASK_TIMEOUT` | `600.0` | `delegate_code` 整体执行超时（秒） |
+| `QWEN_TIMEOUT` | `140.0` | 单次 LLM HTTP 请求超时（秒） |
+| `QWEN_TASK_TIMEOUT` | `150.0` | `delegate_code` 软时间预算（秒；Agy 设为 `150` 防 180s 硬超时，Codex 模板设为 `360`） |
 | `QWEN_VERIFY_TIMEOUT` | `120.0` | `verify_command` 单次执行超时（秒） |
-| `QWEN_DEFAULT_MAX_TOKENS` | `8192` | 默认 `max_tokens` |
+| `QWEN_DEFAULT_MAX_TOKENS` | `16384` | 默认 `max_tokens` |
+| `QWEN_DEFAULT_MAX_TURNS` | `6` | `delegate_code` 默认最大轮次（上限 `15`） |
 | `QWEN_TEMPERATURE` | `0.2` | 默认采样温度 |
-| `QWEN_REASONING_EFFORT` | `xhigh` | 默认推理强度：`off`、`low`、`high`、`xhigh`（设 `none` 使用服务端默认） |
+| `QWEN_REASONING_EFFORT` | `xhigh` | `ask_qwen` / `batch_ask_qwen` 默认推理强度：`off`、`low`、`high`、`xhigh`（设 `none` 用服务端默认） |
+| `QWEN_DELEGATE_REASONING_EFFORT` | `low` | 多轮 `delegate_code` 默认推理强度（单次调用可显式覆盖） |
+| `QWEN_PRESERVE_REASONING` | `false` | 是否在多轮工具对话历史中保留旧的 `reasoning_content` |
 | `QWEN_MAX_FILE_BYTES` | `262144` | 单文件读取上限（字节） |
-| `QWEN_MAX_TOOL_OUTPUT_CHARS` | `16000` | 单次工具返回截断长度（字符） |
+| `QWEN_MAX_TOOL_OUTPUT_CHARS` | `8000` | 单次工具返回截断长度（字符） |
 | `QWEN_MCP_TRANSPORT` | `stdio` | 默认传输模式：`stdio` 或 `streamable-http` |

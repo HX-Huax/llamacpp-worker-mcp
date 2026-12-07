@@ -7,6 +7,9 @@ BASE_URL="${QWEN_BASE_URL:-http://127.0.0.1:18080/v1}"
 MODEL="${QWEN_MODEL:-auto}"
 CONCURRENCY="${QWEN_MAX_CONCURRENCY:-4}"
 EFFORT="${QWEN_REASONING_EFFORT:-xhigh}"
+DELEGATE_EFFORT="${QWEN_DELEGATE_REASONING_EFFORT:-low}"
+MAX_TOKENS="${QWEN_DEFAULT_MAX_TOKENS:-16384}"
+MAX_TURNS="${QWEN_DEFAULT_MAX_TURNS:-6}"
 TARGET="both"
 SKIP_CHECK=0
 
@@ -15,13 +18,16 @@ usage() {
 Usage: ./install.sh [OPTIONS]
 
 Options:
-  --base-url <url>      llama.cpp OpenAI endpoint (default: http://127.0.0.1:18080/v1)
-  --model <name>        Model ID or 'auto' (default: auto)
-  --concurrency <n>     Max concurrent worker requests (default: 4)
-  --effort <level>      Default reasoning effort: off|low|high|xhigh (default: xhigh)
-  --target <target>     Client config target: agy|codex|both|none (default: both)
-  --skip-check          Skip live endpoint check after install
-  -h, --help            Show this help message
+  --base-url <url>          llama.cpp OpenAI endpoint (default: http://127.0.0.1:18080/v1)
+  --model <name>            Model ID or 'auto' (default: auto)
+  --concurrency <n>         Max concurrent worker requests (default: 4)
+  --effort <level>          Default reasoning effort for ask_qwen: off|low|high|xhigh (default: xhigh)
+  --delegate-effort <level> Default reasoning effort for delegate_code (default: low)
+  --max-tokens <n>          Default max_tokens (default: 16384)
+  --max-turns <n>           Default max_turns for delegate_code (default: 6)
+  --target <target>         Client config target: agy|codex|both|none (default: both)
+  --skip-check              Skip live endpoint check after install
+  -h, --help                Show this help message
 EOF
 }
 
@@ -41,6 +47,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --effort)
       EFFORT="${2:?Missing value for --effort}"
+      shift 2
+      ;;
+    --delegate-effort)
+      DELEGATE_EFFORT="${2:?Missing value for --delegate-effort}"
+      shift 2
+      ;;
+    --max-tokens)
+      MAX_TOKENS="${2:?Missing value for --max-tokens}"
+      shift 2
+      ;;
+    --max-turns)
+      MAX_TURNS="${2:?Missing value for --max-turns}"
       shift 2
       ;;
     --target)
@@ -85,13 +103,22 @@ WORKER_BIN="${REPO_DIR}/.venv/bin/qwen-worker-mcp"
 if [[ "${TARGET}" == "agy" || "${TARGET}" == "both" ]]; then
   AGY_CONFIG="${HOME}/.gemini/config/mcp_config.json"
   mkdir -p "$(dirname "${AGY_CONFIG}")"
-  "${PYTHON_BIN}" - "${AGY_CONFIG}" "${WORKER_BIN}" "${BASE_URL}" "${MODEL}" "${CONCURRENCY}" "${EFFORT}" <<'PY'
+  "${PYTHON_BIN}" - "${AGY_CONFIG}" "${WORKER_BIN}" "${BASE_URL}" "${MODEL}" "${CONCURRENCY}" "${EFFORT}" "${DELEGATE_EFFORT}" "${MAX_TOKENS}" "${MAX_TURNS}" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 config_path = Path(sys.argv[1])
-worker_bin, base_url, model, concurrency, effort = sys.argv[2:7]
+(
+    worker_bin,
+    base_url,
+    model,
+    concurrency,
+    effort,
+    delegate_effort,
+    max_tokens,
+    max_turns,
+) = sys.argv[2:10]
 
 data = {}
 if config_path.exists() and config_path.read_text(encoding="utf-8").strip():
@@ -107,9 +134,14 @@ env = {
     "QWEN_BASE_URL": base_url,
     "QWEN_MODEL": model,
     "QWEN_MAX_CONCURRENCY": str(concurrency),
+    "QWEN_DEFAULT_MAX_TOKENS": str(max_tokens),
+    "QWEN_TASK_TIMEOUT": "150",
+    "QWEN_DEFAULT_MAX_TURNS": str(max_turns),
 }
 if effort and effort.lower() not in ("none", "default"):
     env["QWEN_REASONING_EFFORT"] = effort
+if delegate_effort and delegate_effort.lower() not in ("none", "default"):
+    env["QWEN_DELEGATE_REASONING_EFFORT"] = delegate_effort
 
 servers["qwen-worker"] = {
     "command": worker_bin,
@@ -134,7 +166,11 @@ if [[ "${TARGET}" == "codex" || "${TARGET}" == "both" ]]; then
       QWEN_BASE_URL="${BASE_URL}" \
       QWEN_MODEL="${MODEL}" \
       QWEN_MAX_CONCURRENCY="${CONCURRENCY}" \
+      QWEN_DEFAULT_MAX_TOKENS="${MAX_TOKENS}" \
+      QWEN_DEFAULT_MAX_TURNS="${MAX_TURNS}" \
       QWEN_REASONING_EFFORT="${EFFORT}" \
+      QWEN_DELEGATE_REASONING_EFFORT="${DELEGATE_EFFORT}" \
+      QWEN_TASK_TIMEOUT="360" \
         "${WORKER_BIN}" --print-config codex
     } >> "${CODEX_CONFIG}"
     echo "==> Appended qwen-worker MCP config to ${CODEX_CONFIG}"

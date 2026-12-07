@@ -5,7 +5,7 @@ import json
 import os
 import signal
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,7 +17,11 @@ _BASE_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a line range from a file inside the project directory.",
+            "description": (
+                "Read a bounded line range (default 150 lines, max 250 lines per call) from a file. "
+                "Do not re-read files already provided in full or read large files page-by-page; "
+                "use search_text first."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -31,7 +35,10 @@ _BASE_TOOLS: list[dict[str, Any]] = [
                     },
                     "end_line": {
                         "type": "integer",
-                        "description": "1-based inclusive end line (default 300).",
+                        "description": (
+                            "1-based inclusive end line (default start_line + 149; "
+                            "capped at 250 lines per call)."
+                        ),
                     },
                 },
                 "required": ["path"],
@@ -232,24 +239,21 @@ def _truncate_output(text: str, limit: int) -> str:
 
 def _build_system_prompt(has_verify: bool, dry_run: bool) -> str:
     parts = [
-        "You are a focused software engineering worker executing a bounded coding task.",
+        "You are a focused software engineering worker executing a bounded coding task quickly and accurately.",
         "Rules:",
-        "1. Read existing code and inspect context before editing; never guess APIs or file contents.",
-        "2. You may ONLY modify files listed under 'Allowed writable files'. Use `edit_file` for targeted edits and `write_file` for new files or full rewrites.",
-        "3. Keep changes minimal, clean, and strictly scoped to the requested task.",
-        "4. Never claim tests passed or files were changed unless you actually performed those tool calls.",
+        "1. Files marked `[COMPLETE]` in Preloaded File Contents are already complete — DO NOT call `read_file` on them.",
+        "2. For large or truncated reference files, NEVER read page-by-page; use `search_text` to find exact symbols/definitions and `read_file` only a tight ~50-120 line window.",
+        "3. Batch independent `edit_file` / `write_file` calls together in a single turn. For new files or straightforward tasks, write/edit on Turn 1 immediately.",
+        "4. Only modify files listed under 'Allowed writable files'. Never claim tests passed or files changed without calling the tools.",
     ]
     if has_verify:
         parts.append(
-            "5. After completing your edits, call `run_verify` to run the verification command and fix any failures before finishing."
+            "5. After completing your edits, call `run_verify` once. If exit code is 0, stop immediately and return a concise 2-4 line summary without re-reading files."
         )
     elif dry_run:
         parts.append(
-            "5. Note: dry-run mode is active; edits are recorded in memory only and `run_verify` is disabled."
+            "5. Dry-run mode is active: edits are recorded in memory only and `run_verify` is disabled. Finish immediately once edits are applied."
         )
-    parts.append(
-        "When finished, stop calling tools and return a concise summary of what you changed and observed."
-    )
     return "\n".join(parts)
 
 
@@ -290,16 +294,19 @@ async def run_coding_agent(
     task: str,
     context_files: Sequence[str] = (),
     verify_command: str | None = None,
-    max_turns: int = 12,
+    max_turns: int = 6,
     temperature: float | None = None,
     max_tokens: int | None = None,
     reasoning_effort: str | None = None,
+    preserve_reasoning: bool = False,
+    deadline_s: float | None = None,
+    on_progress: Callable[[int, int, str], Awaitable[None]] | None = None,
     verify_timeout: float = 120.0,
-    max_tool_output_chars: int = 16_000,
+    max_tool_output_chars: int = 8_000,
 ) -> AgentRunResult:
     """Run a bounded multi-turn OpenAI tool-calling coding worker inside a WorkspaceSandbox."""
     started = time.monotonic()
-    clamped_turns = max(1, min(30, max_turns))
+    clamped_turns = max(1, min(15, max_turns))
     clean_verify = verify_command.strip() if verify_command and verify_command.strip() else None
     enable_verify = bool(clean_verify and not sandbox.dry_run)
 
@@ -311,10 +318,8 @@ async def run_coding_agent(
         f"- {path} [{'exists' if sandbox.originals.get(path) is not None else 'new'}]"
         for path in sandbox.allowed_write_paths
     )
-    preload_paths = list(sandbox.allowed_write_paths) + [
-        p for p in context_files if p not in sandbox.allowed_write_paths
-    ]
-    preloaded = sandbox.preload_context(preload_paths, char_budget=24_000)
+    preloaded, complete_files = sandbox.preload_for_agent(context_files)
+    read_ranges: dict[str, list[tuple[int, int]]] = {}
 
     user_sections = [
         f"## Task\n{task.strip()}",
@@ -344,28 +349,83 @@ async def run_coding_agent(
     verify_output: str | None = None
     status = "max_turns_reached"
     summary = "Worker reached max_turns before returning a final summary."
+    retried_truncation = False
 
     for turn in range(1, clamped_turns + 1):
+        if on_progress is not None:
+            try:
+                await on_progress(
+                    turn, clamped_turns, f"Qwen worker turn {turn}/{clamped_turns}"
+                )
+            except Exception:
+                pass
+
+        per_call_timeout: float | None = None
+        if deadline_s is not None:
+            remaining = deadline_s - (time.monotonic() - started)
+            if remaining < 12.0:
+                status = "time_budget_reached"
+                summary = (
+                    f"Stopped gracefully at turn {turn - 1}/{clamped_turns} "
+                    f"to stay within {deadline_s:.0f}s time budget."
+                )
+                break
+            per_call_timeout = max(
+                10.0, min(llm.config.request_timeout, remaining - 2.0)
+            )
+
         turns_used = turn
-        result = await llm.chat(
-            messages=messages,
-            tools=tools,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            reasoning_effort=reasoning_effort,
-        )
+        try:
+            result = await llm.chat(
+                messages=messages,
+                tools=tools,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+                timeout_s=per_call_timeout,
+            )
+        except RuntimeError as exc:
+            if deadline_s is not None and "timed out" in str(exc).lower():
+                status = "time_budget_reached"
+                summary = (
+                    f"LLM call timed out near {deadline_s:.0f}s budget at "
+                    f"turn {turn}/{clamped_turns}: {exc}"
+                )
+                break
+            raise
+
         last_model = result.model
         total_prompt_tokens += result.prompt_tokens
         total_completion_tokens += result.completion_tokens
 
         if not result.tool_calls:
+            if result.finish_reason == "length" and not result.content.strip():
+                enough_time = (
+                    deadline_s is None
+                    or (deadline_s - (time.monotonic() - started)) >= 20.0
+                )
+                if not retried_truncation and turn < clamped_turns and enough_time:
+                    retried_truncation = True
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your previous response hit max_tokens before finishing a tool call. "
+                                "Keep reasoning very brief and emit the write_file or edit_file call "
+                                "immediately (or write a concise complete implementation)."
+                            ),
+                        }
+                    )
+                    continue
+                status = "truncated"
+                summary = (
+                    "Model returned empty content because output hit max_tokens/length limit."
+                )
+                break
+
             status = "completed"
             if result.content.strip():
                 summary = result.content.strip()
-            elif result.finish_reason == "length":
-                summary = (
-                    "(model returned empty content because output hit max_tokens/length limit)"
-                )
             else:
                 summary = "(completed without additional summary)"
             break
@@ -406,7 +466,7 @@ async def run_coding_agent(
             "content": result.content,
             "tool_calls": assistant_tool_calls,
         }
-        if result.reasoning_content:
+        if preserve_reasoning and result.reasoning_content:
             assistant_msg["reasoning_content"] = result.reasoning_content
         messages.append(assistant_msg)
 
@@ -418,6 +478,8 @@ async def run_coding_agent(
                     name=tc.name,
                     args=args,
                     sandbox=sandbox,
+                    complete_files=complete_files,
+                    read_ranges=read_ranges,
                     verify_command=clean_verify if enable_verify else None,
                     verify_timeout=verify_timeout,
                     max_output_chars=max_tool_output_chars,
@@ -457,6 +519,8 @@ async def _dispatch_tool(
     name: str,
     args: dict[str, Any],
     sandbox: WorkspaceSandbox,
+    complete_files: set[str],
+    read_ranges: dict[str, list[tuple[int, int]]],
     verify_command: str | None,
     verify_timeout: float,
     max_output_chars: int,
@@ -464,9 +528,34 @@ async def _dispatch_tool(
     try:
         if name == "read_file":
             path = str(args["path"])
-            start_line = int(args.get("start_line", 1))
-            end_line = int(args.get("end_line", 300))
-            return sandbox.read_file(path, start_line=start_line, end_line=end_line), None, None
+            rel_posix = sandbox.resolve_rel_path(path)
+            start_line = max(1, int(args.get("start_line", 1)))
+            raw_end = args.get("end_line")
+            end_line = None if raw_end is None else int(raw_end)
+            check_end = (
+                (start_line + 149)
+                if end_line is None
+                else min(max(start_line, end_line), start_line + 249)
+            )
+            if rel_posix in complete_files or any(
+                s <= start_line and check_end <= e
+                for s, e in read_ranges.get(rel_posix, ())
+            ):
+                return (
+                    f"[File '{rel_posix}' (lines {start_line}-{check_end}) is already in context above "
+                    "and unchanged since last read; do not re-read. Proceed to edit_file/write_file or run_verify.]",
+                    None,
+                    None,
+                )
+            output, rel_posix, actual_start, actual_end, total = (
+                sandbox.read_file_with_bounds(
+                    path, start_line=start_line, end_line=end_line
+                )
+            )
+            read_ranges.setdefault(rel_posix, []).append((actual_start, actual_end))
+            if total == 0 or (actual_start == 1 and actual_end >= total):
+                complete_files.add(rel_posix)
+            return output, None, None
 
         if name == "list_files":
             subdir = str(args.get("subdir", "."))
@@ -483,21 +572,27 @@ async def _dispatch_tool(
             old_text = str(args["old_text"])
             new_text = str(args["new_text"])
             replace_all = bool(args.get("replace_all", False))
-            return (
-                sandbox.edit_file(
-                    path=path,
-                    old_text=old_text,
-                    new_text=new_text,
-                    replace_all=replace_all,
-                ),
-                None,
-                None,
+            output = sandbox.edit_file(
+                path=path,
+                old_text=old_text,
+                new_text=new_text,
+                replace_all=replace_all,
             )
+            if not output.startswith("Error:"):
+                rel_posix = sandbox.resolve_rel_path(path)
+                complete_files.discard(rel_posix)
+                read_ranges.pop(rel_posix, None)
+            return output, None, None
 
         if name == "write_file":
             path = str(args["path"])
             content = str(args["content"])
-            return sandbox.write_file(path=path, content=content), None, None
+            output = sandbox.write_file(path=path, content=content)
+            if not output.startswith("Error:"):
+                rel_posix = sandbox.resolve_rel_path(path)
+                complete_files.discard(rel_posix)
+                read_ranges.pop(rel_posix, None)
+            return output, None, None
 
         if name == "run_verify":
             if not verify_command:

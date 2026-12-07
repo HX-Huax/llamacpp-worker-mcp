@@ -214,6 +214,7 @@ class LlamaCppClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        timeout_s: float | None = None,
     ) -> ChatResult:
         """Execute a chat completion call with optional tools and reasoning effort."""
         model = await self.resolve_model()
@@ -221,6 +222,9 @@ class LlamaCppClient:
             reasoning_effort if reasoning_effort is not None else self.config.reasoning_effort
         )
         extra_body = _build_extra_body(effective_effort)
+        effective_timeout = (
+            timeout_s if timeout_s is not None else self.config.request_timeout
+        )
 
         kwargs: dict[str, Any] = {
             "model": model,
@@ -232,6 +236,8 @@ class LlamaCppClient:
                 self.config.default_max_tokens if max_tokens is None else max_tokens
             ),
         }
+        if timeout_s is not None:
+            kwargs["timeout"] = timeout_s
         if tools:
             kwargs["tools"] = tools
         if extra_body:
@@ -251,7 +257,7 @@ class LlamaCppClient:
         except APITimeoutError as exc:
             raise RuntimeError(
                 f"Request to llama.cpp at {self.config.base_url} timed out after "
-                f"{self.config.request_timeout}s: {exc}"
+                f"{effective_timeout:.1f}s: {exc}"
             ) from exc
         except APIConnectionError as exc:
             raise RuntimeError(

@@ -32,9 +32,14 @@ def _render_agy_config(cmd: str, cfg: WorkerConfig) -> str:
         "QWEN_BASE_URL": cfg.base_url,
         "QWEN_MODEL": cfg.model,
         "QWEN_MAX_CONCURRENCY": str(cfg.max_concurrency),
+        "QWEN_DEFAULT_MAX_TOKENS": str(cfg.default_max_tokens),
+        "QWEN_TASK_TIMEOUT": str(int(cfg.task_timeout)),
+        "QWEN_DEFAULT_MAX_TURNS": str(cfg.default_max_turns),
     }
     if cfg.reasoning_effort:
         env["QWEN_REASONING_EFFORT"] = cfg.reasoning_effort
+    if cfg.delegate_reasoning_effort:
+        env["QWEN_DELEGATE_REASONING_EFFORT"] = cfg.delegate_reasoning_effort
 
     payload = {
         "mcpServers": {
@@ -49,23 +54,32 @@ def _render_agy_config(cmd: str, cfg: WorkerConfig) -> str:
 
 
 def _render_codex_config(cmd: str, cfg: WorkerConfig) -> str:
-    effort_line = (
-        f'QWEN_REASONING_EFFORT = "{cfg.reasoning_effort}"\n'
-        if cfg.reasoning_effort
-        else ""
-    )
-    return (
-        "[mcp_servers.qwen-worker]\n"
-        f'command = "{cmd}"\n'
-        "args = []\n"
-        "startup_timeout_sec = 20\n"
-        f"tool_timeout_sec = {int(cfg.task_timeout)}\n\n"
-        "[mcp_servers.qwen-worker.env]\n"
-        f'QWEN_BASE_URL = "{cfg.base_url}"\n'
-        f'QWEN_MODEL = "{cfg.model}"\n'
-        f'QWEN_MAX_CONCURRENCY = "{cfg.max_concurrency}"\n'
-        f"{effort_line}"
-    )
+    explicit_timeout = os.environ.get("QWEN_TASK_TIMEOUT", "").strip()
+    codex_task_timeout = int(cfg.task_timeout) if explicit_timeout else 360
+    tool_timeout_sec = max(600, codex_task_timeout + 60)
+
+    lines = [
+        "[mcp_servers.qwen-worker]",
+        f'command = "{cmd}"',
+        "args = []",
+        "startup_timeout_sec = 20",
+        f"tool_timeout_sec = {tool_timeout_sec}",
+        "",
+        "[mcp_servers.qwen-worker.env]",
+        f'QWEN_BASE_URL = "{cfg.base_url}"',
+        f'QWEN_MODEL = "{cfg.model}"',
+        f'QWEN_MAX_CONCURRENCY = "{cfg.max_concurrency}"',
+        f'QWEN_DEFAULT_MAX_TOKENS = "{cfg.default_max_tokens}"',
+        f'QWEN_TASK_TIMEOUT = "{codex_task_timeout}"',
+        f'QWEN_DEFAULT_MAX_TURNS = "{cfg.default_max_turns}"',
+    ]
+    if cfg.reasoning_effort:
+        lines.append(f'QWEN_REASONING_EFFORT = "{cfg.reasoning_effort}"')
+    if cfg.delegate_reasoning_effort:
+        lines.append(
+            f'QWEN_DELEGATE_REASONING_EFFORT = "{cfg.delegate_reasoning_effort}"'
+        )
+    return "\n".join(lines) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:

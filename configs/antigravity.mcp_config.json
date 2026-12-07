@@ -7,7 +7,11 @@
         "QWEN_BASE_URL": "http://127.0.0.1:18080/v1",
         "QWEN_MODEL": "auto",
         "QWEN_MAX_CONCURRENCY": "4",
-        "QWEN_REASONING_EFFORT": "xhigh"
+        "QWEN_DEFAULT_MAX_TOKENS": "16384",
+        "QWEN_TASK_TIMEOUT": "150",
+        "QWEN_DEFAULT_MAX_TURNS": "6",
+        "QWEN_REASONING_EFFORT": "xhigh",
+        "QWEN_DELEGATE_REASONING_EFFORT": "low"
       }
     }
   }
